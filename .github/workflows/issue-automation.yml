@@ -1,0 +1,375 @@
+name: Issue Management Automation
+
+on:
+  issues:
+    types: [opened, labeled]
+
+jobs:
+  issue-triage:
+    name: Issue Triage
+    runs-on: ubuntu-latest
+    if: github.event.action == 'opened'
+    steps:
+      - name: Add needs-triage label
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            
+            // Add needs-triage label
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: ['needs-triage']
+            });
+            
+            console.log('Added needs-triage label');
+
+      - name: Determine category labels
+        uses: actions/github-script@v7
+        id: category
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const title = context.payload.issue.title.toLowerCase();
+            
+            let categoryLabel = null;
+            
+            // Check for category keywords in title (case-insensitive)
+            if (title.includes('bug')) {
+              categoryLabel = 'bug';
+            } else if (title.includes('epic')) {
+              categoryLabel = 'epic';
+            } else if (title.includes('maintenance')) {
+              categoryLabel = 'maintenance';
+            }
+            
+            if (categoryLabel) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                labels: [categoryLabel]
+              });
+              console.log(`Added category label: ${categoryLabel}`);
+              core.setOutput('category', categoryLabel);
+            } else {
+              core.setOutput('category', '');
+            }
+
+      - name: Determine priority labels
+        uses: actions/github-script@v7
+        id: priority
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const title = context.payload.issue.title.toLowerCase();
+            const body = context.payload.issue.body ? context.payload.issue.body.toLowerCase() : '';
+            const combinedText = title + ' ' + body;
+            
+            let priorityLabel = 'priority-medium'; // Default
+            
+            // Check for critical keywords (highest priority)
+            const criticalKeywords = ['critical', 'urgent', 'production', 'outage'];
+            const hasCritical = criticalKeywords.some(keyword => combinedText.includes(keyword));
+            
+            // Check for high priority keywords
+            const highKeywords = ['important', 'high', 'blocking'];
+            const hasHigh = highKeywords.some(keyword => combinedText.includes(keyword));
+            
+            // Check for low priority keywords
+            const lowKeywords = ['low', 'nice-to-have', 'minor'];
+            const hasLow = lowKeywords.some(keyword => combinedText.includes(keyword));
+            
+            // Priority assignment: highest wins
+            if (hasCritical) {
+              priorityLabel = 'priority-critical';
+            } else if (hasHigh) {
+              priorityLabel = 'priority-high';
+            } else if (hasLow) {
+              priorityLabel = 'priority-low';
+            }
+            // Otherwise default to priority-medium
+            
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: [priorityLabel]
+            });
+            
+            console.log(`Added priority label: ${priorityLabel}`);
+            core.setOutput('priority', priorityLabel);
+
+      - name: Remove needs-triage after triage complete
+        uses: actions/github-script@v7
+        if: always()
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            
+            try {
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                name: 'needs-triage'
+              });
+              console.log('Removed needs-triage label');
+            } catch (error) {
+              console.log('Label may already be removed or does not exist:', error.message);
+            }
+
+  task-breakdown:
+    name: Task Breakdown
+    runs-on: ubuntu-latest
+    needs: issue-triage
+    if: |
+      github.event.action == 'opened' &&
+      contains(github.event.issue.title, 'Epic')
+    steps:
+      - name: Create sub-issues for Epic
+        uses: actions/github-script@v7
+        id: create-subissues
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const parentIssueNumber = context.issue.number;
+            const parentTitle = context.payload.issue.title;
+            
+            const taskNames = [
+              'Requirements Analysis',
+              'Design and Architecture',
+              'Implementation',
+              'Testing and Documentation'
+            ];
+            
+            const subIssueNumbers = [];
+            
+            // Create 4 sub-issues
+            for (let i = 0; i < 4; i++) {
+              const taskNum = i + 1;
+              const taskName = taskNames[i];
+              const subIssueTitle = `[SUBTASK] ${parentTitle} - Task ${taskNum}: ${taskName}`;
+              const subIssueBody = `Related to #${parentIssueNumber}\n\nThis is a sub-task of the epic issue #${parentIssueNumber}.`;
+              
+              const response = await github.rest.issues.create({
+                owner,
+                repo,
+                title: subIssueTitle,
+                body: subIssueBody,
+                labels: ['enhancement', 'needs-review'],
+                assignees: []
+              });
+              
+              subIssueNumbers.push(response.data.number);
+              console.log(`Created sub-issue #${response.data.number}`);
+            }
+            
+            // Store sub-issue numbers for later use
+            core.setOutput('sub_issue_numbers', JSON.stringify(subIssueNumbers));
+            
+            // Update parent issue with checklist
+            const checklistContent = `## Epic Tasks\n\n${subIssueNumbers.map((num, i) => `- [ ] #${num} - Task ${i + 1}: ${taskNames[i]}`).join('\n')}`;
+            
+            // Get current body and append checklist
+            const currentIssue = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: parentIssueNumber
+            });
+            
+            const currentBody = currentIssue.data.body || '';
+            const newBody = currentBody.endsWith('\n') ? currentBody + checklistContent : currentBody + '\n\n' + checklistContent;
+            
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number: parentIssueNumber,
+              body: newBody
+            });
+            
+            console.log('Updated parent issue with epic tasks checklist');
+
+  auto-response:
+    name: Auto Response
+    runs-on: ubuntu-latest
+    needs: issue-triage
+    if: github.event.action == 'opened'
+    steps:
+      - name: Check if first-time contributor
+        uses: actions/github-script@v7
+        id: first-time
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const authorLogin = context.payload.issue.user.login;
+            const issueNumber = context.issue.number;
+            
+            // Skip if author is a bot
+            if (authorLogin === 'github-actions[bot]' || authorLogin.endsWith('[bot]')) {
+              core.setOutput('is_first_time', false);
+              return;
+            }
+            
+            // Get all issues in this repository by this author (excluding bot issues)
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'all',
+              creator: authorLogin,
+              per_page: 100
+            });
+            
+            // Filter out issues created by bots
+            const humanIssues = issues.filter(issue => 
+              !issue.user.login.endsWith('[bot]')
+            );
+            
+            // Check if this is the first issue by this author in this repo
+            // We need to exclude the current issue from the count
+            const previousIssues = humanIssues.filter(issue => issue.number !== issueNumber);
+            
+            const isFirstTime = previousIssues.length === 0;
+            
+            if (isFirstTime) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                labels: ['first-time-contributor']
+              });
+              console.log('Added first-time-contributor label');
+            }
+            
+            core.setOutput('is_first_time', isFirstTime.toString());
+
+      - name: Post welcome message for first-time contributors
+        uses: actions/github-script@v7
+        if: steps.first-time.outputs.is_first_time == 'true'
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            
+            const welcomeMessage = `🎉 Welcome to the repository! Thank you for creating your first issue.\n\nWe appreciate your contribution and will review it shortly.`;
+            
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: welcomeMessage
+            });
+            
+            console.log('Posted welcome message');
+
+      - name: Post type-specific response
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const title = context.payload.issue.title.toLowerCase();
+            const labels = context.payload.issue.labels.map(l => l.name);
+            
+            let comment = '';
+            
+            // Bug report guidelines
+            if (labels.includes('bug')) {
+              comment = `Thank you for reporting this bug!\n\n**Bug Report Guidelines:**\n\nPlease ensure your bug report includes:\n- Clear steps to reproduce the issue\n- Expected vs actual behavior\n- Environment details (OS, browser, version)\n- Screenshots if applicable\n\nOur team will investigate and respond as soon as possible.`;
+            }
+            // Epic/feature request guidelines
+            else if (labels.includes('epic')) {
+              comment = `Thank you for proposing this feature!\n\n**Feature Request Process:**\n\nFor epic-level features, we follow this process:\n1. Requirements gathering and analysis\n2. Design and architecture planning\n3. Implementation in phases\n4. Testing and documentation\n\nThe sub-tasks have been automatically created below this issue. Please review them and provide any additional context needed.`;
+            }
+            // Maintenance guidelines
+            else if (labels.includes('maintenance')) {
+              comment = `Thank you for suggesting this maintenance task!\n\n**Maintenance Guidelines:**\n\nFor maintenance tasks, please consider:\n- Impact on existing functionality\n- Dependencies and affected components\n- Estimated effort and timeline\n- Any rollback procedures needed\n\nWe'll evaluate this during our regular maintenance cycle.`;
+            }
+            
+            if (comment) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: comment
+              });
+              console.log('Posted type-specific response');
+            }
+
+      - name: Set milestone for high/critical priority issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            const labels = context.payload.issue.labels.map(l => l.name);
+            
+            const highPriorityLabels = ['priority-high', 'priority-critical'];
+            const hasHighPriority = highPriorityLabels.some(label => labels.includes(label));
+            
+            if (hasHighPriority) {
+              // Get or create milestone v1.0.0
+              const milestones = await github.paginate(github.rest.issues.listMilestones, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100
+              });
+              
+              let milestone = milestones.find(m => m.title === 'v1.0.0');
+              
+              if (!milestone) {
+                milestone = await github.rest.issues.createMilestone({
+                  owner,
+                  repo,
+                  title: 'v1.0.0',
+                  state: 'open'
+                });
+                console.log('Created milestone v1.0.0');
+              }
+              
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                milestone: milestone.number
+              });
+              
+              console.log(`Set milestone to v1.0.0 (ID: ${milestone.number})`);
+            }
+
+      - name: Change status from needs-triage to needs-review
+        uses: actions/github-script@v7
+        if: always()
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issueNumber = context.issue.number;
+            
+            try {
+              // Remove needs-triage
+              await github.rest.issues.removeLabel({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                name: 'needs-triage'
+              });
+              console.log('Removed needs-triage label');
+            } catch (error) {
+              console.log('Label may already be removed:', error.message);
+            }
+            
+            // Add needs-review
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              labels: ['needs-review']
+            });
+            console.log('Added needs-review label');
